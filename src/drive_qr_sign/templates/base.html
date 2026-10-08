@@ -103,16 +103,27 @@
   .who { font-size: .9rem; color: var(--muted); margin-top: 1.25rem; }
   .note { font-size: .85rem; color: var(--muted); }
 
-  /* 署名待ち／署名済みの切り替え */
-  /* タブは3つ。スマホの幅でもラベルの途中で折り返さない（狭ければ余白を詰める） */
-  .tabs { display: flex; flex-wrap: wrap; gap: .5rem; margin: .5rem 0 1rem; }
+  /* 署名待ち／差し戻し／署名済みの切り替え。幅を3等分した下線タブ。
+     丸いボタンを並べた形だと、押して何かが起きるボタンと見分けがつかなかった */
+  .tabs {
+    display: grid; grid-auto-flow: column; grid-auto-columns: 1fr;
+    margin: .5rem 0 1rem; border-bottom: 1px solid var(--line);
+  }
   .tabs a {
-    white-space: nowrap;
-    padding: .35rem clamp(.6rem, 2.5vw, 1rem); border: 1px solid var(--line); border-radius: 999px;
+    white-space: nowrap; text-align: center;
+    padding: .7rem .25rem .6rem; margin-bottom: -1px;
+    border-bottom: 3px solid transparent;
     color: var(--muted); text-decoration: none; font-size: .9rem;
   }
-  .tabs a[aria-current] { border-color: var(--seal); color: var(--ink); font-weight: 600; }
-  .tabs b { color: var(--seal); margin-left: .25rem; }
+  .tabs a:hover { color: var(--ink); }
+  .tabs a[aria-current] { border-bottom-color: var(--seal); color: var(--ink); font-weight: 600; }
+  /* 件数は丸いバッジ。開いているタブだけ朱色にする */
+  .tabs b {
+    display: inline-block; min-width: 1.5em; margin-left: .3rem; padding: 0 .4em;
+    border-radius: 999px; background: var(--line); color: var(--muted);
+    font-size: .75rem; line-height: 1.5; font-weight: 600;
+  }
+  .tabs a[aria-current] b { background: var(--seal); color: #fff; }
 
   .signed { margin: 0; padding: 0; list-style: none; font-size: .85rem; text-align: left; }
   .signed li {
