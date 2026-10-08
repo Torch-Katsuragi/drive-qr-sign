@@ -39,6 +39,8 @@
   }
 
   * { box-sizing: border-box; }
+  /* form などに display を当てていると hidden が効かなくなる。一覧から外した行・空になった一覧に使う */
+  [hidden] { display: none !important; }
   html { overflow-x: hidden; }
   body {
     margin: 0;
@@ -102,9 +104,11 @@
   .note { font-size: .85rem; color: var(--muted); }
 
   /* 署名待ち／署名済みの切り替え */
-  .tabs { display: flex; gap: .5rem; margin: .5rem 0 1rem; }
+  /* タブは3つ。スマホの幅でもラベルの途中で折り返さない（狭ければ余白を詰める） */
+  .tabs { display: flex; flex-wrap: wrap; gap: .5rem; margin: .5rem 0 1rem; }
   .tabs a {
-    padding: .35rem 1rem; border: 1px solid var(--line); border-radius: 999px;
+    white-space: nowrap;
+    padding: .35rem clamp(.6rem, 2.5vw, 1rem); border: 1px solid var(--line); border-radius: 999px;
     color: var(--muted); text-decoration: none; font-size: .9rem;
   }
   .tabs a[aria-current] { border-color: var(--seal); color: var(--ink); font-weight: 600; }

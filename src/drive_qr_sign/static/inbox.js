@@ -159,16 +159,11 @@ async function decline(item, reasonBox, button) {
       headers: { "X-Requested-With": "inbox" },
     });
     if (!response.ok) throw new Error(await reason(response));
-    item.classList.add("declined");
-    item.querySelector(".state").textContent = "差し戻しました";
     const pick = item.querySelector(".pick");
-    if (pick) {
-      pick.checked = false;
-      pick.disabled = true;
-    }
-    item.querySelector("details").open = false;
+    if (pick) pick.checked = false;
+    item.classList.add("declined");
+    move(item, "waiting", "declined");
     item.closest("form")?.dispatchEvent(new Event("change"));
-    loadDetail(item);
   } catch (error) {
     console.error(error);
     button.disabled = false;
@@ -190,9 +185,7 @@ async function withdraw(item, button) {
       headers: { "X-Requested-With": "inbox" },
     });
     if (!response.ok) throw new Error(await reason(response));
-    item.classList.add("withdrawn");
-    item.querySelector(".state").textContent = "取り下げました（署名待ちに戻りました）";
-    loadDetail(item);
+    move(item, "declined", "waiting");
   } catch (error) {
     console.error(error);
     button.disabled = false;
@@ -214,11 +207,7 @@ async function revoke(item, button) {
       headers: { "X-Requested-With": "inbox" },
     });
     if (!response.ok) throw new Error(await reason(response));
-    item.classList.add("revoked");
-    item.querySelector(".state").textContent = "取り消しました（署名待ちに戻りました）";
-    loadDetail(item);
-    const viewer = item.querySelector(".viewer");
-    if (viewer) attachViewer(viewer)();
+    move(item, "signed", "waiting");
   } catch (error) {
     console.error(error);
     button.disabled = false;
@@ -273,7 +262,7 @@ function setUpBatch(form) {
     // 先に見た目を済ませる。待たせるのは、押した人ではなくサーバのキュー
     for (const item of queue) {
       settle(item, "done", "署名済み");
-      item.querySelector("details").open = false;
+      move(item, "waiting", "signed");
     }
     refresh();
 
@@ -295,7 +284,9 @@ function setUpBatch(form) {
         })
         .catch((error) => {
           console.error(error);
+          // 断られた行だけ一覧に戻し、理由を出す
           settle(item, "failed", error.message || "受け付けられませんでした");
+          move(item, "signed", "waiting", { back: true });
           refresh();
         });
     }
@@ -355,6 +346,40 @@ document.addEventListener("change", (event) => {
 });
 
 // ---- 共通 ----
+
+/**
+ * 行を今のタブから外し、タブの件数を動かす。押した瞬間に消すので、
+ * 署名済み・差し戻しにしたものが署名待ちに残って見えることはない。
+ * back を付けると、外した行を元に戻す（受け付けを断られたとき）。
+ */
+function move(item, from, to, { back = false } = {}) {
+  item.querySelector("details").open = false;
+  item.hidden = !back;
+  bump(from, -1);
+  bump(to, +1);
+  const list = item.closest("ul.inbox");
+  if (list) showEmpty(list);
+}
+
+function bump(name, delta) {
+  const counter = document.querySelector(`.tabs [data-count="${name}"]`);
+  if (counter) counter.textContent = String(Math.max(0, Number(counter.textContent) + delta));
+}
+
+/** 行が全部消えたら、一覧ごと隠して「ありません」を出す。戻ってきたら逆。 */
+function showEmpty(list) {
+  const empty = ![...list.querySelectorAll(".item")].some((item) => !item.hidden);
+  const block = list.closest("form") || list;
+  block.hidden = empty;
+  let message = block.nextElementSibling;
+  if (!message?.classList.contains("empty")) {
+    message = document.createElement("p");
+    message.className = "empty";
+    message.textContent = "この一覧の書類はありません。";
+    block.after(message);
+  }
+  message.hidden = !empty;
+}
 
 function note(text) {
   const p = document.createElement("p");

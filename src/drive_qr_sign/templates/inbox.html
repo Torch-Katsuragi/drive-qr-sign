@@ -43,11 +43,11 @@
 {% else %}
   <p class="who">{{ email }}</p>
   <nav class="tabs">
-    <a href="/" {% if view == "waiting" %}aria-current="page"{% endif %}>署名待ち <b>{{ waiting | length }}</b></a>
+    <a href="/" {% if view == "waiting" %}aria-current="page"{% endif %}>署名待ち <b data-count="waiting">{{ waiting | length }}</b></a>
     {% if can_decline %}
-      <a href="/?view=declined" {% if view == "declined" %}aria-current="page"{% endif %}>差し戻し <b>{{ declined | length }}</b></a>
+      <a href="/?view=declined" {% if view == "declined" %}aria-current="page"{% endif %}>差し戻し <b data-count="declined">{{ declined | length }}</b></a>
     {% endif %}
-    <a href="/?view=signed" {% if view == "signed" %}aria-current="page"{% endif %}>署名済み <b>{{ signed | length }}</b></a>
+    <a href="/?view=signed" {% if view == "signed" %}aria-current="page"{% endif %}>署名済み <b data-count="signed">{{ signed | length }}</b></a>
   </nav>
 
   {#
