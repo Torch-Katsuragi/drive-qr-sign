@@ -641,6 +641,53 @@ def test_the_record_is_still_sent_when_the_answer_comes_first(fields_pdf: Path, 
     assert [notice.signer_email for notice in sent] == ["kumiaicho@example.test"]
 
 
+def test_every_signature_in_the_pdf_can_be_matched_to_its_mail(fields_pdf: Path, dev_cert, tmp_path: Path):
+    """最終版の PDF から、署名ごとに記録メールのハッシュを再現できる。
+
+    これが管理者による捏造への対抗の要。アプリを通った署名には必ずメールがあり、
+    メールのハッシュは最終版の PDF から切り出して確かめられる。メールと合わない署名は、
+    アプリの外で作られたものと分かる。
+    """
+    from drive_qr_sign.signing import signature_receipts
+
+    store_dir = tmp_path / "store"
+    store_dir.mkdir()
+    (store_dir / f"{FILE_ID}.pdf").write_bytes(fields_pdf.read_bytes())
+    sent = []
+
+    class RecordingNotifier:
+        def notify(self, notice):
+            sent.append(notice)
+
+    key, cert = dev_cert
+    identity = FakeIdentityProvider()
+    client = TestClient(
+        create_app(
+            document_store=LocalDocumentStore(store_dir),
+            signer_directory=SignerDirectory(
+                {
+                    "kumiaicho@example.test": SignerEntry(role="組合長"),
+                    "kanji@example.test": None,
+                }
+            ),
+            identity_provider=identity,
+            signer=load_signer(key, cert),
+            qr_secret=SECRET,
+            tsa_url=None,
+            notifier=RecordingNotifier(),
+        )
+    )
+    for email in ("kumiaicho@example.test", "kanji@example.test"):
+        identity.email = email
+        client.post(f"/s/{FILE_ID}/sign?m={make_mac(SECRET, FILE_ID)}", data={"csrf": _csrf(email)})
+
+    final = (store_dir / f"{FILE_ID}.signed.pdf").read_bytes()
+    receipts = signature_receipts(final)
+    assert [(signer, digest) for _, signer, digest in receipts] == [
+        (notice.signer_email, notice.digest) for notice in sent
+    ]
+
+
 def test_a_signature_made_elsewhere_shows_up_on_the_next_screen(
     fields_pdf: Path, dev_cert, tmp_path: Path, monkeypatch
 ):

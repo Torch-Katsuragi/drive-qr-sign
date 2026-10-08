@@ -11,6 +11,7 @@ TSA の URL と署名鍵はいずれも引数で受け取る。どちらを使�
 
 from __future__ import annotations
 
+import hashlib
 import io
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -253,6 +254,25 @@ def list_signatures(pdf: bytes) -> list[tuple[str, str]]:
         name = embedded.sig_object.get("/Name")
         found.append((embedded.field_name, str(name) if name else ""))
     return found  # 押された順に返る（増分更新の積み順）
+
+
+def signature_receipts(pdf: bytes) -> list[tuple[str, str, str]]:
+    """署名ごとに (フィールド名, 署名者, その署名を押した直後の PDF の SHA-256) を返す。
+
+    記録メールに書いたハッシュと突き合わせるためのもの。署名は増分更新で積まれ、
+    各署名はそれを押した時点のファイル終端までを覆う。だから**最終版の PDF から
+    その位置までを切り出せば、押した直後の PDF とバイト単位で同じになる**。
+    メールのハッシュと合わない署名、メールが無い署名は、アプリを通っていない。
+    """
+    reader = PdfFileReader(io.BytesIO(pdf))
+    found = []
+    for embedded in reader.embedded_signatures:
+        end = embedded.byte_range[2] + embedded.byte_range[3]
+        name = embedded.sig_object.get("/Name")
+        found.append(
+            (embedded.field_name, str(name) if name else "", hashlib.sha256(pdf[:end]).hexdigest())
+        )
+    return found
 
 
 def last_signature(pdf: bytes) -> tuple[str, str] | None:
