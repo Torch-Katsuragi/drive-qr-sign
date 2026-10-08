@@ -7,8 +7,8 @@ from __future__ import annotations
 
 import pytest
 
-from drive_qr_sign.documents import DocumentNotFound, field_mark
-from drive_qr_sign.drive import DriveDocumentStore
+from drive_qr_sign.documents import DocumentNotFound, TooManyDeclines, field_mark, person_mark
+from drive_qr_sign.drive import DECLINE_SLOTS, DriveDocumentStore
 
 
 class FakeRequest:
@@ -25,6 +25,9 @@ class FakeRequest:
 class FakeFiles:
     def __init__(self, drive: "FakeDrive"):
         self._drive = drive
+
+    def get(self, fileId: str, fields=None, supportsAllDrives=None):
+        return FakeRequest({"appProperties": dict(self._drive.app_properties.get(fileId, {}))})
 
     def get_media(self, fileId: str):
         if fileId not in self._drive.contents:
@@ -49,6 +52,15 @@ class FakeFiles:
         self._drive.contents[fileId] = media_body.getbytes(0, media_body.size())
         self._drive.versions[fileId] = self._drive.versions.get(fileId, 1) + 1
         return FakeRequest({"id": fileId, "version": str(self._drive.versions[fileId])})
+
+
+class FakeComments:
+    def __init__(self, drive: "FakeDrive"):
+        self._drive = drive
+
+    def create(self, fileId: str, body: dict, fields=None):
+        self._drive.posted.setdefault(fileId, []).append(body["content"])
+        return FakeRequest({"id": "c"})
 
 
 class FakePermissions:
@@ -78,12 +90,16 @@ class FakeDrive:
         # files.list の返し（ページごと）と、呼ばれたときの引数
         self.pages: list[dict] = [{"files": []}]
         self.list_calls: list[dict] = []
+        self.posted: dict[str, list[str]] = {}  # 付けたコメント
 
     def files(self):
         return FakeFiles(self)
 
     def permissions(self):
         return FakePermissions(self)
+
+    def comments(self):
+        return FakeComments(self)
 
 
 @pytest.fixture
@@ -287,3 +303,47 @@ def test_each_thread_gets_its_own_client():
     worker.start()
     worker.join()
     assert len(made) == 2  # 別のスレッドでは別のものを作る
+
+
+def test_a_decline_is_noted_on_the_file_and_told_to_the_author(store):
+    """差し戻しは appProperties に、理由はコメントに。PDF の中身は変えない。"""
+    document_store, drive = store
+    document_store.record_decline("doc-1", "Kanji@Example.test", "2026-10-08T10:00:00+09:00", "金額違い")
+
+    assert drive.contents["doc-1"] == b"%PDF-1.7 original"
+    [comment] = drive.posted["doc-1"]
+    assert "金額違い" in comment and "Kanji@Example.test" in comment
+    [decline] = document_store.declines("doc-1")
+    assert decline.email == "kanji@example.test"
+    assert decline.at == "2026-10-08T10:00:00+09:00"
+
+    drive.pages = [
+        {"files": [{"id": "doc-1", "name": "a.pdf", "md5Checksum": "h1", "appProperties": drive.app_properties["doc-1"]}]}
+    ]
+    [listed] = document_store.shared_with("x@example.test")
+    assert listed.declined == {person_mark("kanji@example.test")}
+
+
+def test_a_withdrawn_decline_disappears(store):
+    document_store, drive = store
+    document_store.record_decline("doc-1", "kanji@example.test", "t1", "x")
+    document_store.withdraw_decline("doc-1", "KANJI@example.test", "t2")
+
+    assert document_store.declines("doc-1") == []
+    assert len(drive.posted["doc-1"]) == 2  # 取り下げたことも作成者に届く
+
+
+def test_declines_and_filled_fields_share_drives_limits(store):
+    """埋まっている欄の書き留めを目いっぱい使っても、差し戻しの枠は残る。"""
+    document_store, drive = store
+    document_store.record_filled("doc-1", "h1", [f"silent-{i}" for i in range(285)])
+    for i in range(DECLINE_SLOTS):
+        document_store.record_decline("doc-1", f"p{i}@example.test", "2026-10-08T10:00:00+09:00", "x")
+
+    properties = drive.app_properties["doc-1"]
+    assert len(properties) <= 30
+    assert all(len(key.encode()) + len(value.encode()) <= 124 for key, value in properties.items())
+    with pytest.raises(TooManyDeclines):
+        document_store.record_decline("doc-1", "one-more@example.test", "t", "x")
+    # 同じ人が言い直すのは数に入らない
+    document_store.record_decline("doc-1", "p0@example.test", "t", "y")

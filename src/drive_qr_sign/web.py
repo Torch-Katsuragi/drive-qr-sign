@@ -38,7 +38,14 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from .documents import DocumentNotFound, DocumentStore, SharedDocument, field_mark
+from .documents import (
+    DocumentNotFound,
+    DocumentStore,
+    SharedDocument,
+    TooManyDeclines,
+    field_mark,
+    person_mark,
+)
 from .identity import (
     SILENT_FIELD_PREFIX,
     IdentityProvider,
@@ -100,6 +107,8 @@ FIELDS_TTL = 6 * 3600.0
 PENDING_TTL = 15 * 60.0
 # 書き戻す直前に他の人の署名と重なったとき、取り直して押し直す回数
 CONFLICT_RETRIES = 3
+# 差し戻しの理由の長さの上限。Drive のコメントに載せるので、手紙ではなく一言を想定する
+MAX_REASON = 500
 JST = timezone(timedelta(hours=9))
 
 # 印影の種類。画面の選択肢と `_seal_source` の分岐で同じ名前を使う
@@ -455,8 +464,11 @@ def create_app(
             "csrf": _csrf_token(qr_secret, shared.file_id, email),
         }
 
-    def _listing(email: str) -> tuple[list[dict], list[dict]]:
-        """その人に共有されている書類を、署名待ちと署名済みに分ける。
+    def _listing(email: str) -> tuple[list[dict], list[dict], list[dict]]:
+        """その人に共有されている書類を、署名待ち・差し戻し・署名済みに分ける。
+
+        差し戻しは署名待ちのうち、本人が「このままでは押せない」と返したもの。
+        判定は倉庫の書き留め（declined）だけで決まり、中身は要らない。
 
         ⚠署名済みの書類は溜まっていく。1件ずつ中身を落として確かめると、件数ぶん
         待たせる（1件あたり数百ミリ秒〜1秒）。だから倉庫に書き留めた「埋まっている欄」
@@ -467,7 +479,8 @@ def create_app(
         role = signer_directory.role_for(email)
         role_mark = field_mark(role) if role else None
         silent_mark = field_mark(silent_field_name(email))
-        waiting, signed = [], []
+        me = person_mark(email)
+        waiting, declined, signed = [], [], []
         for shared in document_store.shared_with(email):
             # 一覧に出たこと自体が「見てよい」の根拠（shared_with の約束）。
             # 1件ずつ共有設定を問い合わせ直さずに済むよう、ここで覚えておく
@@ -494,18 +507,21 @@ def create_app(
             mode, mode_role = _mode_for(email, all_fields, empty_fields)
             if mode in SIGNABLE and _is_pending(shared.file_id, email):
                 signed.append(_row(shared, email, mode_role, "受付済み"))
+            elif mode in SIGNABLE and me in shared.declined:
+                declined.append(_row(shared, email, mode_role, "差し戻し済み"))
             elif mode in SIGNABLE:
                 waiting.append(_row(shared, email, mode_role))
             else:
                 signed.append(_row(shared, email, mode_role))
         logger.info(
-            "一覧: %s 待ち%d件 済み%d件 (%.0fms)",
+            "一覧: %s 待ち%d件 差し戻し%d件 済み%d件 (%.0fms)",
             email,
             len(waiting),
+            len(declined),
             len(signed),
             (time.perf_counter() - started) * 1000,
         )
-        return waiting, signed
+        return waiting, declined, signed
 
     def _signed_by(pdf: bytes) -> list[dict]:
         """この書類に押されている署名の一覧。押印枠のものも、不可視のものも。
@@ -531,6 +547,17 @@ def create_app(
             return None
         field, signer = found
         return field if signer.strip().lower() == email.strip().lower() else None
+
+    _can_decline = getattr(document_store, "record_decline", None) is not None
+
+    def _declines(file_id: str) -> list:
+        """この書類を差し戻している人。倉庫が差し戻しを持たなければ空。"""
+        if not _can_decline:
+            return []
+        try:
+            return document_store.declines(file_id)
+        except DocumentNotFound:
+            return []
 
     def _back_to_list(view: str = "") -> RedirectResponse:
         """押した後・取り消した後は一覧へ戻す（JS が動かない端末の経路）。"""
@@ -566,7 +593,7 @@ def create_app(
         """
         email = identity_provider.verified_email(request)
         can_list = getattr(document_store, "shared_with", None) is not None
-        waiting, signed = _listing(email) if email and can_list else ([], [])
+        waiting, declined, signed = _listing(email) if email and can_list else ([], [], [])
         return TEMPLATES.TemplateResponse(
             request=request,
             name="inbox.html",
@@ -574,9 +601,11 @@ def create_app(
                 "email": email,
                 "can_log_in": login_routes is not None,
                 "can_list": can_list,
-                "view": "signed" if view == "signed" else "waiting",
+                "view": view if view in {"signed", "declined"} else "waiting",
                 "waiting": waiting,
+                "declined": declined,
                 "signed": signed,
+                "can_decline": _can_decline,
                 # 選べる印影。先頭が既定（_seal_source の落ちる順と同じ）
                 "seal_choices": _seal_choices(request, email) if email else [],
             },
@@ -612,6 +641,7 @@ def create_app(
                 # 取り消せるのは自分が最後の押し手のときだけ
                 "revocable": _revocable_field(pdf, email) is not None,
                 "document_url": _web_url(file_id),
+                "declined_by": [{"who": d.email, "at": d.at} for d in _declines(file_id)],
             },
             headers={"Cache-Control": "no-store"},
         )
@@ -887,6 +917,66 @@ def create_app(
         if request.headers.get("x-requested-with") == "inbox":
             return JSONResponse({"status": "revoked"})
         return _back_to_list("signed")
+
+    def _decliner(request: Request, file_id: str, m: str, csrf: str) -> str:
+        """差し戻し・取り下げを頼んできた本人。押せる立場の人でなければ断る。"""
+        if not _can_decline:
+            raise HTTPException(status_code=404, detail="この環境では差し戻しを使えません")
+        pdf = _load(file_id, m)
+        email = identity_provider.verified_email(request)
+        if not email:
+            raise HTTPException(status_code=401, detail="ログインが必要です")
+        if not hmac.compare_digest(_csrf_token(qr_secret, file_id, email), csrf):
+            raise HTTPException(status_code=403, detail="フォームの有効期限が切れています")
+        mode, _, _ = _situation(pdf, email, file_id)
+        if mode == MODE_STRANGER:
+            raise HTTPException(status_code=403, detail="この書類を見られるアカウントではありません")
+        if mode not in SIGNABLE:
+            # 押したあとに返すなら、先に署名を取り消す。署名と差し戻しを同時には持たせない
+            raise HTTPException(status_code=409, detail="署名済み（または受付済み）の書類は差し戻せません")
+        return email
+
+    @app.post("/s/{file_id}/decline")
+    def do_decline(
+        request: Request, file_id: str, m: str = "", csrf: str = Form(""), reason: str = Form("")
+    ) -> Response:
+        """このままでは押せない、と作成者へ返す。
+
+        PDF には何も足さない。署名欄に「否」を押す形にすると、Acrobat では
+        有効な署名として表示され、承認と読み違えられる。差し戻しは回覧の状態であって、
+        書類の内容への意思表示ではないので、Drive 側（appProperties とコメント）に置く。
+        """
+        email = _decliner(request, file_id, m, csrf)
+        reason = reason.strip()
+        if not reason:
+            raise HTTPException(status_code=400, detail="差し戻す理由を書いてください")
+        if len(reason) > MAX_REASON:
+            raise HTTPException(status_code=400, detail=f"理由は{MAX_REASON}文字までにしてください")
+        at = datetime.now(JST).isoformat(timespec="seconds")
+        try:
+            document_store.record_decline(file_id, email, at, reason)
+        except TooManyDeclines as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+        except DocumentNotFound:
+            raise HTTPException(status_code=404, detail="書類が見つかりません")
+        logger.info("差し戻し: %s %s", file_id, email)
+        if request.headers.get("x-requested-with") == "inbox":
+            return JSONResponse({"status": "declined"})
+        return _back_to_list("declined")
+
+    @app.post("/s/{file_id}/withdraw")
+    def do_withdraw(request: Request, file_id: str, m: str = "", csrf: str = Form("")) -> Response:
+        """差し戻しを取り下げて、署名待ちに戻す（直してもらった、思い直した）。"""
+        email = _decliner(request, file_id, m, csrf)
+        at = datetime.now(JST).isoformat(timespec="seconds")
+        try:
+            document_store.withdraw_decline(file_id, email, at)
+        except DocumentNotFound:
+            raise HTTPException(status_code=404, detail="書類が見つかりません")
+        logger.info("差し戻しの取り下げ: %s %s", file_id, email)
+        if request.headers.get("x-requested-with") == "inbox":
+            return JSONResponse({"status": "withdrawn"})
+        return _back_to_list()
 
     @app.get("/seal/preview.png")
     def seal_preview(request: Request, choice: str = "") -> Response:

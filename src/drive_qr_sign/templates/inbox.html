@@ -44,6 +44,9 @@
   <p class="who">{{ email }}</p>
   <nav class="tabs">
     <a href="/" {% if view == "waiting" %}aria-current="page"{% endif %}>署名待ち <b>{{ waiting | length }}</b></a>
+    {% if can_decline %}
+      <a href="/?view=declined" {% if view == "declined" %}aria-current="page"{% endif %}>差し戻し <b>{{ declined | length }}</b></a>
+    {% endif %}
     <a href="/?view=signed" {% if view == "signed" %}aria-current="page"{% endif %}>署名済み <b>{{ signed | length }}</b></a>
   </nav>
 
@@ -68,6 +71,7 @@
         <ul class="inbox">
           {% for item in waiting %}
             <li class="item"
+                {% if can_decline %}data-decline="/s/{{ item.file_id }}/decline?m={{ item.mac }}"{% endif %}
                 data-action="/s/{{ item.file_id }}/sign?m={{ item.mac }}"
                 data-csrf="{{ item.csrf }}">
               <input type="checkbox" class="pick" aria-label="{{ item.name }} を選ぶ">
@@ -126,6 +130,32 @@
       </form>
     {% endif %}
 
+  {% elif view == "declined" %}
+    {#
+      差し戻した書類。理由は作成者へ Drive のコメントとして届いている。
+      直してもらったら取り下げて、署名待ちに戻す。
+    #}
+    {% if not declined %}
+      <p>差し戻した書類はありません。</p>
+    {% else %}
+      <ul class="inbox done-list">
+        {% for item in declined %}
+          <li class="item"
+              data-withdraw="/s/{{ item.file_id }}/withdraw?m={{ item.mac }}"
+              data-csrf="{{ item.csrf }}">
+            <details>
+              <summary>
+                <span class="name">{{ item.name }}</span>
+                <span class="tag">{% if item.role %}{{ item.role }}欄{% else %}確認の記録{% endif %}</span>
+                <span class="state" aria-live="polite">{{ item.state }}</span>
+              </summary>
+              {{ body(item) }}
+            </details>
+          </li>
+        {% endfor %}
+      </ul>
+    {% endif %}
+
   {% else %}
     {% if not signed %}
       <p>署名済みの書類はありません。</p>
@@ -149,7 +179,7 @@
     {% endif %}
   {% endif %}
 
-  {% if (view == "waiting" and waiting) or (view == "signed" and signed) %}
+  {% if (view == "waiting" and waiting) or (view == "declined" and declined) or (view == "signed" and signed) %}
     {# ⚠module ではない素のスクリプトで見張る。module ごと動かない端末では、ボタンが押せないまま黙る #}
     <script>
       setTimeout(function () {

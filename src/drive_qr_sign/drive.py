@@ -20,18 +20,41 @@ import io
 import threading
 from pathlib import Path
 
-from .documents import DocumentNotFound, SharedDocument, field_mark
+from .documents import (
+    Decline,
+    DocumentNotFound,
+    SharedDocument,
+    TooManyDeclines,
+    decline_comment,
+    field_mark,
+    person_mark,
+    withdraw_comment,
+)
 
 DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
 PDF_MIME = "application/pdf"
 
 # 埋まっている欄の書き留め（appProperties。このアプリにしか見えない）。
-# 値は1つ124バイトまで、アプリごとに1ファイル30個まで、という Drive の枠に収める。
+# 値は1つ124バイトまで（鍵と値の合計）、アプリごとに1ファイル30個まで、という Drive の枠に収める。
 # 印（8文字）を15個ずつ詰めて FILLED_SLOTS 個に分け、どの中身についてのものかを FILLED_HASH_KEY に置く
 FILLED_HASH_KEY = "fm"
 FILLED_KEY = "f{}"
-FILLED_SLOTS = 29
+FILLED_SLOTS = 19  # 285欄まで。残りの枠は差し戻しに回す（以前は29）
 MARKS_PER_SLOT = 15
+
+# 差し戻し。1人1つ、鍵は `x<その人の印>`、値は `<日時>|<アドレス>`。
+# 30個の枠のうち、埋まっている欄の書き留めが使わない分（30 - 1 - FILLED_SLOTS）まで
+DECLINE_PREFIX = "x"
+DECLINE_SLOTS = 30 - 1 - FILLED_SLOTS
+
+
+def _decode_declines(properties: dict | None) -> list[Decline]:
+    declines = []
+    for key, value in (properties or {}).items():
+        if key.startswith(DECLINE_PREFIX) and value and "|" in value:
+            at, email = value.split("|", 1)
+            declines.append(Decline(email, at))
+    return declines
 
 
 def _encode_filled(content_hash: str, filled: list[str]) -> dict[str, str | None]:
@@ -222,12 +245,14 @@ class DriveDocumentStore:
             )
             for item in response.get("files", []):
                 content_hash = item.get("md5Checksum")
+                properties = item.get("appProperties")
                 found.append(
                     SharedDocument(
                         item["id"],
                         item.get("name") or item["id"],
                         content_hash,
-                        _decode_filled(item.get("appProperties"), content_hash),
+                        _decode_filled(properties, content_hash),
+                        frozenset(person_mark(d.email) for d in _decode_declines(properties)),
                     )
                 )
             page_token = response.get("nextPageToken")
@@ -248,6 +273,54 @@ class DriveDocumentStore:
             body={"appProperties": _encode_filled(content_hash, filled)},
             fields="id",
             supportsAllDrives=True,
+        ).execute()
+
+    def declines(self, file_id: str) -> list[Decline]:
+        try:
+            result = (
+                self._service.files()
+                .get(fileId=file_id, fields="appProperties", supportsAllDrives=True)
+                .execute()
+            )
+        except Exception as exc:
+            raise DocumentNotFound(f"取得できない: {file_id}") from exc
+        return _decode_declines(result.get("appProperties"))
+
+    def record_decline(self, file_id: str, email: str, at: str, reason: str) -> None:
+        """差し戻しを appProperties に書き留め、理由を Drive のコメントとして残す。
+
+        コメントにするのは、作成者へ知らせる仕組みを自前で持たないため。
+        Drive はファイルのオーナーに新しいコメントをメールで知らせる。
+        理由は appProperties には置かない（124バイトに収まらないし、アプリにしか見えない）。
+        """
+        key = DECLINE_PREFIX + person_mark(email)
+        value = f"{at}|{email.strip().lower()}"
+        if len((key + value).encode("utf-8")) > 124:
+            raise TooManyDeclines("メールアドレスが長すぎて、差し戻しを書き留められません")
+        others = [d for d in self.declines(file_id) if person_mark(d.email) != person_mark(email)]
+        if len(others) >= DECLINE_SLOTS:
+            raise TooManyDeclines(
+                f"この書類はすでに{len(others)}人が差し戻しています。作成者に直接伝えてください"
+            )
+        self._set_property(file_id, key, value)
+        self._comment(file_id, decline_comment(email, at, reason))
+
+    def withdraw_decline(self, file_id: str, email: str, at: str) -> None:
+        self._set_property(file_id, DECLINE_PREFIX + person_mark(email), None)
+        self._comment(file_id, withdraw_comment(email, at))
+
+    def _set_property(self, file_id: str, key: str, value: str | None) -> None:
+        # ⚠中身は変えないが、Drive の更新日時は進む（record_filled と同じ）
+        self._service.files().update(
+            fileId=file_id,
+            body={"appProperties": {key: value}},
+            fields="id",
+            supportsAllDrives=True,
+        ).execute()
+
+    def _comment(self, file_id: str, text: str) -> None:
+        self._service.comments().create(
+            fileId=file_id, body={"content": text}, fields="id"
         ).execute()
 
     def can_read(self, file_id: str, email: str) -> bool:

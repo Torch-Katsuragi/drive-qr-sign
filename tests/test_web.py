@@ -57,6 +57,15 @@ class CountingStore:
     def shared_with(self, email: str):
         return self.inner.shared_with(email)
 
+    def declines(self, file_id: str):
+        return self.inner.declines(file_id)
+
+    def record_decline(self, file_id: str, email: str, at: str, reason: str):
+        return self.inner.record_decline(file_id, email, at, reason)
+
+    def withdraw_decline(self, file_id: str, email: str, at: str):
+        return self.inner.withdraw_decline(file_id, email, at)
+
 
 @pytest.fixture
 def env(fields_pdf: Path, dev_cert, tmp_path: Path):
@@ -1193,5 +1202,105 @@ def test_a_stale_note_is_not_trusted(fields_pdf: Path, dev_cert, tmp_path: Path)
     client, _ = _marking_app(store, dev_cert)
 
     assert [a.split("/")[2] for a, _ in _inbox_rows(client.get("/").text)] == ["doc-a"]
+
+
+# --- 差し戻し ---------------------------------------------------------------
+
+
+def _decline(client, file_id: str, email: str, reason: str = "金額が見積と違います"):
+    return client.post(
+        f"/s/{file_id}/decline?m={make_mac(SECRET, file_id)}",
+        data={"csrf": _csrf(email, file_id), "reason": reason},
+        headers={"X-Requested-With": "inbox"},
+    )
+
+
+def _declined_rows(body: str) -> list[str]:
+    return re.findall(r'data-withdraw="/s/([^/"]+)/withdraw', body)
+
+
+def _waiting(client) -> list[str]:
+    return [action.split("/")[2] for action, _ in _inbox_rows(client.get("/").text)]
+
+
+def test_declining_moves_the_document_out_of_the_waiting_list(inbox):
+    """差し戻した書類は署名待ちから消え、差し戻しに並ぶ。PDF には何も書き込まない。"""
+    client, identity, store_dir = inbox
+    identity.email = "kumiaicho@example.test"
+    original = (store_dir / "doc-a.pdf").read_bytes()
+
+    assert _decline(client, "doc-a", identity.email).status_code == 200
+
+    assert _waiting(client) == ["doc-b", "memo"]
+    assert _declined_rows(client.get("/?view=declined").text) == ["doc-a"]
+    assert (store_dir / "doc-a.pdf").read_bytes() == original
+    assert not (store_dir / "doc-a.signed.pdf").exists()
+
+
+def test_the_reason_reaches_the_author(inbox):
+    """理由は作成者に届く側（Drive ならコメント）に置く。"""
+    client, identity, store_dir = inbox
+    identity.email = "kumiaicho@example.test"
+    _decline(client, "doc-a", identity.email, "日付が先月のままです")
+
+    comment = (store_dir / "doc-a.comments.txt").read_text(encoding="utf-8")
+    assert "【差し戻し】kumiaicho@example.test" in comment
+    assert "日付が先月のままです" in comment
+
+
+def test_everyone_who_opens_it_sees_who_declined(inbox):
+    client, identity, _ = inbox
+    identity.email = "kanji@example.test"
+    _decline(client, "doc-a", identity.email)
+
+    identity.email = "kumiaicho@example.test"
+    declined_by = _detail(client, "doc-a").json()["declined_by"]
+    assert [d["who"] for d in declined_by] == ["kanji@example.test"]
+    # 差し戻しは本人のものだけ。ほかの人の署名待ちには残る
+    assert "doc-a" in _waiting(client)
+
+
+def test_a_decline_needs_a_reason(inbox):
+    client, identity, _ = inbox
+    identity.email = "kumiaicho@example.test"
+    assert _decline(client, "doc-a", identity.email, "   ").status_code == 400
+    assert _decline(client, "doc-a", identity.email, "あ" * 501).status_code == 400
+    assert _declined_rows(client.get("/?view=declined").text) == []
+
+
+def test_a_signed_document_cannot_be_declined(inbox):
+    """署名と差し戻しを同時には持たせない。返したいなら先に署名を取り消す。"""
+    client, identity, _ = inbox
+    identity.email = "kumiaicho@example.test"
+    action, csrf = _inbox_rows(client.get("/").text)[0]
+    client.post(action, data={"csrf": csrf})
+
+    assert _decline(client, "doc-a", identity.email).status_code == 409
+
+
+def test_declining_needs_the_form_from_your_own_screen(inbox):
+    client, identity, _ = inbox
+    identity.email = "kumiaicho@example.test"
+    response = client.post(
+        f"/s/doc-a/decline?m={make_mac(SECRET, 'doc-a')}",
+        data={"csrf": _csrf("kanji@example.test", "doc-a"), "reason": "x"},
+    )
+    assert response.status_code == 403
+
+
+def test_withdrawing_puts_it_back_in_the_waiting_list(inbox):
+    client, identity, store_dir = inbox
+    identity.email = "kumiaicho@example.test"
+    _decline(client, "doc-a", identity.email)
+
+    response = client.post(
+        f"/s/doc-a/withdraw?m={make_mac(SECRET, 'doc-a')}",
+        data={"csrf": _csrf(identity.email, "doc-a")},
+        headers={"X-Requested-With": "inbox"},
+    )
+    assert response.status_code == 200
+    assert _declined_rows(client.get("/?view=declined").text) == []
+    assert _waiting(client) == ["doc-a", "doc-b", "memo"]
+    assert "【差し戻しの取り下げ】" in (store_dir / "doc-a.comments.txt").read_text(encoding="utf-8")
 
 

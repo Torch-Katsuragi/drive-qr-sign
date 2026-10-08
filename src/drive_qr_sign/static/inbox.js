@@ -1,4 +1,5 @@
 // 書類の一覧。署名待ちはまとめて署名し、署名済みは開いて取り消せる。
+// 署名待ちは開いて差し戻すこともでき、差し戻した書類は取り下げて署名待ちに戻せる。
 //
 // 押した瞬間に「署名済み」にする。サーバがやるのは受け付けまでで（本人と欄の確認だけ）、
 // PDF への署名と書き戻しはサーバ側のキューが後で行う（tasks.py）。受け付けを断られた行だけ、
@@ -60,6 +61,10 @@ function renderDetail(item, box, detail) {
   } else {
     parts.push(note("まだ誰も署名していません。"));
   }
+  // 差し戻しも紙面には出ない。理由は作成者へ Drive のコメントで届いている
+  for (const decline of detail.declined_by || []) {
+    parts.push(note(`差し戻し: ${decline.who}（${decline.at.replace("T", " ").slice(0, 16)}）`));
+  }
   parts.push(
     note(
       detail.empty_fields.length
@@ -96,7 +101,104 @@ function renderDetail(item, box, detail) {
       );
     }
   }
+  if (item.dataset.decline && !item.classList.contains("done") && !item.classList.contains("declined")) {
+    parts.push(declineControl(item));
+  }
+  if (item.dataset.withdraw && !item.classList.contains("withdrawn")) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "quiet";
+    button.textContent = "差し戻しを取り下げる";
+    button.addEventListener("click", () => withdraw(item, button));
+    parts.push(button, note("直してもらった、または思い直したときに使います。署名待ちに戻ります。"));
+  }
   box.replaceChildren(...parts);
+}
+
+/** 差し戻す。最初はボタンだけ出し、押したら理由の欄を開く。 */
+function declineControl(item) {
+  const wrap = document.createElement("div");
+  wrap.className = "decline";
+  const open = document.createElement("button");
+  open.type = "button";
+  open.className = "quiet";
+  open.textContent = "差し戻す…";
+  open.addEventListener("click", () => {
+    const reason = document.createElement("textarea");
+    reason.rows = 3;
+    reason.maxLength = 500;
+    reason.placeholder = "差し戻す理由（書類の作成者に届きます）";
+    const send = document.createElement("button");
+    send.type = "button";
+    send.className = "quiet";
+    send.textContent = "理由を添えて差し戻す";
+    send.addEventListener("click", () => decline(item, reason, send));
+    wrap.replaceChildren(reason, send, note("PDF には何も書き込みません。理由は Google ドライブのコメントとして作成者に届きます。"));
+    reason.focus();
+  });
+  wrap.append(open);
+  return wrap;
+}
+
+async function decline(item, reasonBox, button) {
+  const reasonText = reasonBox.value.trim();
+  if (!reasonText) {
+    reasonBox.focus();
+    return;
+  }
+  button.disabled = true;
+  button.textContent = "処理中…";
+  const body = new FormData();
+  body.append("csrf", item.dataset.csrf);
+  body.append("reason", reasonText);
+  try {
+    const response = await fetch(item.dataset.decline, {
+      method: "POST",
+      body,
+      credentials: "same-origin",
+      headers: { "X-Requested-With": "inbox" },
+    });
+    if (!response.ok) throw new Error(await reason(response));
+    item.classList.add("declined");
+    item.querySelector(".state").textContent = "差し戻しました";
+    const pick = item.querySelector(".pick");
+    if (pick) {
+      pick.checked = false;
+      pick.disabled = true;
+    }
+    item.querySelector("details").open = false;
+    item.closest("form")?.dispatchEvent(new Event("change"));
+    loadDetail(item);
+  } catch (error) {
+    console.error(error);
+    button.disabled = false;
+    button.textContent = "理由を添えて差し戻す";
+    button.after(note(error.message || "差し戻せませんでした"));
+  }
+}
+
+async function withdraw(item, button) {
+  button.disabled = true;
+  button.textContent = "処理中…";
+  const body = new FormData();
+  body.append("csrf", item.dataset.csrf);
+  try {
+    const response = await fetch(item.dataset.withdraw, {
+      method: "POST",
+      body,
+      credentials: "same-origin",
+      headers: { "X-Requested-With": "inbox" },
+    });
+    if (!response.ok) throw new Error(await reason(response));
+    item.classList.add("withdrawn");
+    item.querySelector(".state").textContent = "取り下げました（署名待ちに戻りました）";
+    loadDetail(item);
+  } catch (error) {
+    console.error(error);
+    button.disabled = false;
+    button.textContent = "差し戻しを取り下げる";
+    button.after(note(error.message || "取り下げられませんでした"));
+  }
 }
 
 async function revoke(item, button) {
@@ -134,7 +236,8 @@ function setUpBatch(form) {
   const button = document.getElementById("batch-sign");
   const selectAll = document.getElementById("select-all");
   const items = () => [...form.querySelectorAll(".item")];
-  const pending = () => items().filter((item) => !item.classList.contains("done"));
+  const pending = () =>
+    items().filter((item) => !item.classList.contains("done") && !item.classList.contains("declined"));
   const picked = () => pending().filter((item) => item.querySelector(".pick").checked);
 
   function refresh() {
@@ -152,7 +255,10 @@ function setUpBatch(form) {
         item.querySelector(".pick").checked = selectAll.checked;
       });
     }
-    if (event.target.classList.contains("pick") || event.target === selectAll) refresh();
+    // form 自身に来る change は、行を差し戻したときの知らせ
+    if (event.target.classList.contains("pick") || event.target === selectAll || event.target === form) {
+      refresh();
+    }
   });
 
   form.addEventListener("submit", (event) => {
