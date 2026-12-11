@@ -18,6 +18,11 @@ QR から来た人が見るのは署名ページ。やることは3つしかな�
 まだ押していないものを並べる。押すのは一覧から署名ページの POST を1件ずつ呼ぶだけで、
 署名の経路は QR から来たときと同じものを通る。
 
+別のオリジンの画面から使うための口（`/api/inbox`）は、一覧と同じ中身を JSON で返す。
+押す・差し戻す・取り消すは、そこに載っている URL（この画面と同じ POST）を呼ぶ。
+許すオリジンは `api_origins` で渡す（CORS）。本人の確かめ方は IdentityProvider に任せる
+（google_identity.py の Bearer）。渡さなければ、この口は今までどおり同じオリジンからしか使えない。
+
 Drive も身元確認も Protocol 越しに受け取るので、実装が差し替わってもこのファイルは変わらない。
 """
 
@@ -34,6 +39,7 @@ import logging
 from pathlib import Path
 
 from fastapi import BackgroundTasks, Body, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -162,8 +168,22 @@ def create_app(
     notifier: Notifier | None = None,
     sign_queue: SignQueue | None = None,
     task_auth=None,
+    api_origins: tuple[str, ...] = (),
 ) -> FastAPI:
     app = FastAPI(title="drive-qr-sign")
+
+    if api_origins:
+        # 別のオリジンの画面から一覧・署名を使わせる。クッキーは渡さない（allow_credentials=False）。
+        # 本人はクッキーではなく Authorization ヘッダーの ID トークンで確かめるので、
+        # ここで許したオリジンでも、利用者がログインしていなければ何もできない
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=list(api_origins),
+            allow_methods=["GET", "POST"],
+            allow_headers=["Authorization", "Content-Type", "X-Requested-With"],
+            allow_credentials=False,
+            max_age=600,
+        )
 
     # 1回の画面表示のあいだ、同じ問い合わせを繰り返さないための覚え書き（cache.py）
     documents = TimedCache(DOCUMENT_TTL)
@@ -609,6 +629,55 @@ def create_app(
                 # 選べる印影。先頭が既定（_seal_source の落ちる順と同じ）
                 "seal_choices": _seal_choices(request, email) if email else [],
             },
+        )
+
+    def _api_row(row: dict) -> dict:
+        """一覧の1行に、その書類に対してできることの URL を添える（このアプリからの相対パス）。"""
+        base = f"/s/{row['file_id']}"
+        query = f"?m={row['mac']}"
+        links = {
+            "document": f"{base}/document.pdf{query}",
+            "detail": f"{base}/detail{query}",
+            "sign": f"{base}/sign{query}",
+            "revoke": f"{base}/revoke{query}",
+        }
+        if _can_decline:
+            links["decline"] = f"{base}/decline{query}"
+            links["withdraw"] = f"{base}/withdraw{query}"
+        return {
+            "file_id": row["file_id"],
+            "name": row["name"],
+            "role": row["role"],
+            "state": row["state"],
+            "csrf": row["csrf"],
+            "links": links,
+        }
+
+    @app.get("/api/inbox")
+    def api_inbox(request: Request) -> JSONResponse:
+        """一覧と同じ中身を JSON で。別のオリジンの画面が、自前の画面で一覧・署名を出すための口。
+
+        POST するときは、行の `csrf` をフォームの `csrf` に入れ、`X-Requested-With: inbox` を
+        付ける（応答が画面への転送ではなく JSON になる）。印影は `seal_choices` から選んで
+        `seal_choice` に入れる。絵は `/seal/preview.png?choice=...` で見られる。
+        """
+        email = identity_provider.verified_email(request)
+        if not email:
+            raise HTTPException(status_code=401, detail="ログインが必要です")
+        if getattr(document_store, "shared_with", None) is None:
+            raise HTTPException(status_code=404, detail="この環境では一覧を出せません")
+        waiting, declined, signed = _listing(email)
+        return JSONResponse(
+            {
+                "email": email,
+                "role": signer_directory.role_for(email),
+                "can_decline": _can_decline,
+                "seal_choices": _seal_choices(request, email),
+                "waiting": [_api_row(row) for row in waiting],
+                "declined": [_api_row(row) for row in declined],
+                "signed": [_api_row(row) for row in signed],
+            },
+            headers={"Cache-Control": "no-store"},
         )
 
     @app.get("/s/{file_id}/document.pdf")

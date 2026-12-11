@@ -20,6 +20,10 @@
     TASKS_QUEUE        署名を後ろへ回す Cloud Tasks のキュー
                        （projects/<p>/locations/<l>/queues/<q>）。無ければその場で署名する
     TASKS_INVOKER      キューが呼び返すときに名乗るサービスアカウント（TASKS_QUEUE と組）
+    API_ORIGINS        一覧・署名を別のオリジンの画面から使わせるときの、そのオリジン
+                       （空白かカンマ区切り。例: https://desk.example.org）。あると
+                       `Authorization: Bearer <ID トークン>` でも本人を確かめ、CORS を許す。
+                       無ければ今までどおり、このアプリの画面からしか使えない
 
 Drive は Cloud Run に紐づいたサービスアカウントで触るので、鍵ファイルは持たない。
 
@@ -61,6 +65,11 @@ def _signer_directory() -> SignerDirectory:
     )
 
 
+def _api_origins() -> tuple[str, ...]:
+    raw = os.environ.get("API_ORIGINS", "")
+    return tuple(origin.rstrip("/") for origin in raw.replace(",", " ").split() if origin)
+
+
 def _identity_provider() -> GoogleIdentityProvider:
     client = json.loads(_required("OAUTH_CLIENT_JSON"))
     section = client.get("web") or client.get("installed") or client
@@ -71,6 +80,7 @@ def _identity_provider() -> GoogleIdentityProvider:
         session_secret=_required("SESSION_SECRET"),
         scopes=scopes,
         cookie_secure=True,  # 本番は https なので必ず付ける
+        accept_bearer=bool(_api_origins()),
     )
 
 
@@ -153,6 +163,7 @@ def build() -> "object":
         notifier=_notifier(),
         sign_queue=sign_queue,
         task_auth=task_auth,
+        api_origins=_api_origins(),
     )
 
 

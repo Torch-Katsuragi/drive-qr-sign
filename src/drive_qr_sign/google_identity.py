@@ -9,6 +9,12 @@
 
 アプリが信じるのは「Google が検証済みだと言っているメールアドレス」だけで、
 そこから先（誰が押印枠を持つか）は署名者名簿が決める。
+
+別のオリジンの画面（組織の業務アプリなど）から一覧・署名を使わせるときは、
+`accept_bearer=True` にすると `Authorization: Bearer <ID トークン>` でも本人を確かめる。
+受け取るのは **このアプリの OAuth クライアント宛て**（aud）に Google が発行した ID トークンだけ。
+相手の画面は Google Identity Services でこのクライアント ID のトークンを取る
+（その画面のオリジンを、OAuth クライアントの「承認済みの JavaScript 生成元」に足しておく）。
 """
 
 from __future__ import annotations
@@ -18,6 +24,8 @@ import hashlib
 import json
 import logging
 import secrets as secrets_module
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlencode
@@ -38,6 +46,9 @@ SESSION_COOKIE = "signer"
 FLOW_COOKIE = "oauth_flow"
 SESSION_MAX_AGE = 12 * 60 * 60  # 半日。回覧1件を押すには十分で、共有端末に残り続けない長さ
 FLOW_MAX_AGE = 10 * 60
+# Bearer の ID トークンを確かめた結果を覚えておく件数。1画面で何本も要求が来るので、
+# 毎回 Google の公開鍵で検証し直さない（期限が来たら捨てる）
+BEARER_CACHE_SIZE = 256
 
 
 @dataclass(frozen=True)
@@ -112,6 +123,7 @@ class GoogleIdentityProvider:
         session_secret: bytes | str,
         scopes: tuple[str, ...] = BASE_SCOPES,
         cookie_secure: bool = True,
+        accept_bearer: bool = False,
         exchange_code=_exchange_code,
         verify_id_token=_verify_id_token,
     ):
@@ -119,6 +131,9 @@ class GoogleIdentityProvider:
         self.redirect_uri = redirect_uri
         self.scopes = scopes
         self.cookie_secure = cookie_secure
+        self.accept_bearer = accept_bearer
+        self._bearer_cache: dict[str, tuple[float, dict | None]] = {}
+        self._bearer_lock = threading.Lock()
         self._exchange_code = exchange_code
         self._verify_id_token = verify_id_token
         self._sessions = URLSafeTimedSerializer(session_secret, salt="signer-session")
@@ -128,12 +143,12 @@ class GoogleIdentityProvider:
     # --- アプリから見える面 ------------------------------------------------
 
     def verified_email(self, request: Request) -> str | None:
-        session = self._session(request)
+        session = self._session(request) or self._bearer(request)
         return session.get("email") if session else None
 
     def picture_url(self, request: Request) -> str | None:
         """アイコンの URL。`profile` スコープを要求していなければ常に None。"""
-        session = self._session(request)
+        session = self._session(request) or self._bearer(request)
         return session.get("picture") if session else None
 
     def _session(self, request: Request) -> dict | None:
@@ -144,6 +159,48 @@ class GoogleIdentityProvider:
             return self._sessions.loads(raw, max_age=SESSION_MAX_AGE)
         except BadSignature:
             return None  # 期限切れか改竄。未ログインとして扱う
+
+    def _bearer(self, request: Request) -> dict | None:
+        """`Authorization: Bearer <ID トークン>` の本人。受け付けない設定・無効なトークンなら None。
+
+        ⚠確かめるのはログインのときと同じこと（署名・発行者・宛先・期限・確認済みのメール）。
+        宛先（aud）はこのアプリの OAuth クライアントに限る。他のアプリ宛てのトークンを
+        持ち込まれても、それで本人とはみなさない。
+        """
+        if not self.accept_bearer:
+            return None
+        header = request.headers.get("authorization", "")
+        scheme, _, token = header.partition(" ")
+        if scheme.lower() != "bearer" or not token.strip():
+            return None
+        token = token.strip()
+        key = hashlib.sha256(token.encode("utf-8")).hexdigest()
+        now = time.time()
+        with self._bearer_lock:
+            cached = self._bearer_cache.get(key)
+        if cached and cached[0] > now:
+            return cached[1]
+
+        session = None
+        expires = now + 60  # 無効だったトークンも少しのあいだ覚えて、検証を繰り返させない
+        try:
+            claims = self._verify_id_token(token, self.client.client_id)
+            if claims.get("email") and claims.get("email_verified"):
+                session = {"email": claims["email"]}
+                if claims.get("picture"):
+                    session["picture"] = claims["picture"]
+                expires = float(claims.get("exp", now + 300))
+        except Exception:
+            logger.info("Bearer の ID トークンを受け付けなかった", exc_info=True)
+
+        with self._bearer_lock:
+            if len(self._bearer_cache) >= BEARER_CACHE_SIZE:
+                for old in [k for k, (until, _) in self._bearer_cache.items() if until <= now] or [
+                    next(iter(self._bearer_cache))
+                ]:
+                    self._bearer_cache.pop(old, None)
+            self._bearer_cache[key] = (expires, session)
+        return session
 
     # --- ログインの経路 ----------------------------------------------------
 
