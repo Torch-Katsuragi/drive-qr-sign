@@ -249,6 +249,34 @@ gcloud run services update drive-qr-sign --region <リージョン> --project <�
 キューが呼び返すのは `PUBLIC_ORIGIN` + `/tasks/sign`。呼び返しに付く OIDC トークンを
 アプリが確かめるので、`--allow-unauthenticated` のままでよい。
 
+## 7.7 組織の別の画面から使う（任意）
+
+組織の業務アプリなど、別のオリジンの画面に「署名待ちの一覧」と「署名」を組み込みたいときに使う。
+署名そのもの（鍵・タイムスタンプ・書き戻し・記録メール）はこれまでどおりこのアプリが行い、
+相手の画面は一覧を読んで、押す・差し戻すを頼むだけになる。
+
+1. OAuth クライアント（手順3のもの）の「承認済みの JavaScript 生成元」に、相手の画面のオリジンを足す
+2. `API_ORIGINS` にそのオリジンを入れる（複数なら空白かカンマ区切り）
+
+```powershell
+gcloud run services update drive-qr-sign --region <リージョン> --project <プロジェクト> `
+  --update-env-vars "API_ORIGINS=https://desk.example.org"
+```
+
+相手の画面がすること:
+
+- Google Identity Services（`google.accounts.id`）で、**このアプリのクライアント ID** の ID トークンを取る。
+  署名者は自分の Google アカウントを選ぶ（相手の画面のログインと同じアカウントでなくてよい）
+- `GET /api/inbox` に `Authorization: Bearer <ID トークン>` を付けて一覧を読む。行ごとに
+  `links`（`document`・`detail`・`sign`・`decline`・`withdraw`・`revoke`）と `csrf` が載っている
+- 押すときは `links.sign` へ POST（フォームに `csrf` と `seal_choice`、ヘッダーに `X-Requested-With: inbox`）。
+  差し戻し（`reason` も）・取り下げ・取り消しも同じ形。書類の PDF は `links.document`、印影の絵は
+  `/seal/preview.png?choice=<seal_choices のどれか>` を同じヘッダーで取る
+
+⚠ID トークンは期限（約1時間）まで、持っている人なら誰でも使える。クッキーのログインと同じく、
+相手の画面には信頼できるものだけを `API_ORIGINS` に入れる。`API_ORIGINS` が無ければ
+Bearer は受け付けず、CORS も許さない（今までどおり、このアプリの画面からしか使えない）。
+
 ## 8. 認証の記録を残す（任意・強く勧める）
 
 ⚠**署名を捏造できるのはアプリの管理者**である（→ README「管理者は署名を捏造できる」）。その対抗になるのは

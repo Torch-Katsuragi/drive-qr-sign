@@ -224,3 +224,90 @@ def test_client_secrets_rejects_a_file_without_credentials(tmp_path):
     path.write_text('{"note": "これは違うファイル"}', encoding="utf-8")
     with pytest.raises(ValueError):
         ClientSecrets.load(path)
+
+
+# --- 別のオリジンの画面から（Bearer の ID トークン） --------------------------------
+
+
+def _whoami_client(provider: GoogleIdentityProvider) -> TestClient:
+    app = FastAPI()
+
+    @app.get("/whoami")
+    def whoami(request: Request):
+        return {"email": provider.verified_email(request), "picture": provider.picture_url(request)}
+
+    return TestClient(app)
+
+
+def test_bearer_is_ignored_unless_turned_on():
+    """既定では受け付けない。入れたい組織だけが API_ORIGINS で開ける。"""
+    provider = make_provider({"email": "signer@example.test", "email_verified": True})
+    client = _whoami_client(provider)
+    response = client.get("/whoami", headers={"Authorization": "Bearer some-id-token"})
+    assert response.json()["email"] is None
+
+
+def test_bearer_id_token_identifies_the_signer():
+    provider = make_provider(
+        {"email": "signer@example.test", "email_verified": True, "picture": "https://lh3.googleusercontent.com/a", "exp": 9_999_999_999},
+        accept_bearer=True,
+    )
+    client = _whoami_client(provider)
+    response = client.get("/whoami", headers={"Authorization": "Bearer some-id-token"})
+    assert response.json() == {"email": "signer@example.test", "picture": "https://lh3.googleusercontent.com/a"}
+
+
+def test_bearer_token_must_be_for_this_client():
+    """宛先（aud）の確認は検証関数に、このアプリのクライアント ID を渡して任せる。"""
+    seen = []
+
+    def verify(token, client_id):
+        seen.append(client_id)
+        raise ValueError("Token has wrong audience")
+
+    provider = GoogleIdentityProvider(
+        CLIENT, redirect_uri=REDIRECT, session_secret="s", cookie_secure=False,
+        accept_bearer=True, verify_id_token=verify,
+    )
+    client = _whoami_client(provider)
+    assert client.get("/whoami", headers={"Authorization": "Bearer other-apps-token"}).json()["email"] is None
+    assert seen == [CLIENT.client_id]
+
+
+def test_bearer_with_unverified_email_is_refused():
+    provider = make_provider({"email": "signer@example.test", "email_verified": False}, accept_bearer=True)
+    client = _whoami_client(provider)
+    assert client.get("/whoami", headers={"Authorization": "Bearer t"}).json()["email"] is None
+
+
+def test_bearer_token_is_verified_once_while_it_is_valid():
+    """1画面で何本も要求が来る。同じトークンを毎回 Google の鍵で検証し直さない。"""
+    calls = []
+
+    def verify(token, client_id):
+        calls.append(token)
+        return {"email": "signer@example.test", "email_verified": True, "exp": 9_999_999_999}
+
+    provider = GoogleIdentityProvider(
+        CLIENT, redirect_uri=REDIRECT, session_secret="s", cookie_secure=False,
+        accept_bearer=True, verify_id_token=verify,
+    )
+    client = _whoami_client(provider)
+    for _ in range(3):
+        assert client.get("/whoami", headers={"Authorization": "Bearer t"}).json()["email"] == "signer@example.test"
+    assert calls == ["t"]
+
+
+def test_session_cookie_still_wins_over_bearer():
+    """同じオリジンの画面（クッキーのログイン）はこれまでどおり。"""
+    provider = make_provider({"email": "cookie@example.test", "email_verified": True}, accept_bearer=True)
+    client = client_for(provider)
+    _, query = start_login(client, provider)
+    client.get("/oauth2/callback", params={"code": "c", "state": query["state"][0]})
+    app = client.app
+
+    @app.get("/whoami")
+    def whoami(request: Request):
+        return {"email": provider.verified_email(request)}
+
+    assert client.get("/whoami", headers={"Authorization": "Bearer t"}).json()["email"] == "cookie@example.test"
