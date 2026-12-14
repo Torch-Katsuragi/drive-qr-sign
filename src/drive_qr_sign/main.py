@@ -12,7 +12,8 @@
     OAUTH_CLIENT_JSON  OAuth クライアント（コンソールの JSON そのまま）
     SIGNERS_JSON       署名者名簿 {"a@example.com": {"role": "組合長", "seal_text": "松本"}}
     PUBLIC_ORIGIN      このサービスの URL（https://... 。リダイレクト URI の組み立てに使う）
-    TSA_URL            省略すると freeTSA
+    TSA_URL            TSA の URL。カンマ区切りで複数書くと前から順に試す
+                       （省略すると DigiCert → Sectigo → freeTSA）
     OAUTH_SCOPES       省略すると openid email
     RESEND_API_KEY     署名の記録メールを送る鍵（Resend）。あるとこちらが優先される
     NOTICE_SENDER      その差出人（例: 〇〇工房 <no-reply@example.com>）
@@ -39,7 +40,7 @@ from .google_identity import BASE_SCOPES, ClientSecrets, GoogleIdentityProvider
 from .identity import SignerDirectory, SignerEntry
 from .notify import GmailNotifier, ResendNotifier, build_gmail_service_from_info
 from .kms import load_kms_signer
-from .signing import FREE_TSA_URL, load_signer_from_pem
+from .signing import DEFAULT_TSA_URLS, load_signer_from_pem, tsa_urls
 from .tasks import TASK_PATH, CloudTasksQueue, verify_task_token
 from .web import create_app
 
@@ -148,7 +149,7 @@ def build() -> "object":
         identity_provider=_identity_provider(),
         signer=_signer(),
         qr_secret=_required("QR_SECRET").encode("utf-8"),
-        tsa_url=os.environ.get("TSA_URL", FREE_TSA_URL),
+        tsa_url=tsa_urls(os.environ.get("TSA_URL")) or DEFAULT_TSA_URLS,
         can_read=store.can_read,
         notifier=_notifier(),
         sign_queue=sign_queue,

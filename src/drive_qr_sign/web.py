@@ -59,7 +59,8 @@ from .tasks import MAX_ATTEMPTS, TASK_PATH, SignJob, SignQueue
 from .seal import MAX_UPLOAD_BYTES, UnusableImage, compose_stamp, prepare_uploaded, render_seal
 from .signing import (
     list_signatures,
-    FREE_TSA_URL,
+    DEFAULT_TSA_URLS,
+    TsaUrls,
     NotRevocable,
     last_signature,
     list_signature_fields,
@@ -157,7 +158,7 @@ def create_app(
     identity_provider: IdentityProvider,
     signer,
     qr_secret: bytes,
-    tsa_url: str | None = FREE_TSA_URL,
+    tsa_url: TsaUrls = DEFAULT_TSA_URLS,
     can_read=None,
     notifier: Notifier | None = None,
     sign_queue: SignQueue | None = None,
