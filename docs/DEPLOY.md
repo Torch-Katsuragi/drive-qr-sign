@@ -128,8 +128,12 @@ gcloud run deploy drive-qr-sign --source . --project <プロジェクト> --regi
   --service-account drive-qr-sign@<プロジェクト>.iam.gserviceaccount.com `
   --allow-unauthenticated --max-instances=1 `
   --set-secrets "QR_SECRET=drive-qr-sign-qr-secret:latest,SESSION_SECRET=drive-qr-sign-session-secret:latest,SIGNERS_JSON=drive-qr-sign-signers:latest,OAUTH_CLIENT_JSON=drive-qr-sign-oauth-client:latest,SIGNING_CERT_PEM=drive-qr-sign-signing-cert:latest" `
-  --set-env-vars "SIGNING_KEY_KMS=projects/<プロジェクト>/locations/<リージョン>/keyRings/drive-qr-sign/cryptoKeys/signing/cryptoKeyVersions/1,PUBLIC_ORIGIN=https://<デプロイ後のURL>,TSA_URL=https://freetsa.org/tsr"
+  --set-env-vars "SIGNING_KEY_KMS=projects/<プロジェクト>/locations/<リージョン>/keyRings/drive-qr-sign/cryptoKeys/signing/cryptoKeyVersions/1,PUBLIC_ORIGIN=https://<デプロイ後のURL>"
 ```
+
+`TSA_URL` を省くと、無料の TSA を DigiCert → Sectigo → freeTSA の順に試す。替えるときはカンマ区切りで並べる
+（`--set-env-vars` の中ではカンマが区切りになるので、`^;^` で区切り文字を替えて渡す:
+`--update-env-vars "^;^TSA_URL=http://timestamp.digicert.com,http://timestamp.sectigo.com"`）。
 
 ⚠**`--max-instances=1` を外さない**。読んで→署名して→書き戻す、のあいだに別の人の
 署名が入ると上書きしてしまうため、書類ごとの鍵で1人ずつ通している。この鍵は
@@ -258,7 +262,7 @@ gcloud run services update drive-qr-sign --region <リージョン> --project <�
 ```powershell
 python toolsrchive_auth_log.py --authorize        # 初回だけ。管理者アカウントで許可する
 python toolsrchive_auth_log.py --folder <DriveフォルダID> --days 7 `
-  --timestamp https://freetsa.org/tsr
+  --timestamp http://timestamp.digicert.com
 ```
 
 Drive にファイルとして置くのが要点。Vault が扱えるのは Gmail や Drive の**中身**であって

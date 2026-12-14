@@ -7,16 +7,21 @@ pyHanko の薄いラッパで、このアプリが PDF に対して行う操作�
 
 TSA の URL と署名鍵はいずれも引数で受け取る。どちらを使うかは未決事項なので、
 決まっていない間もこのモジュールは書き換えずに済むようにしてある（docs/DESIGN.md 参照）。
+
+TSA は複数渡せる。前から順に試し、落ちていたら次の TSA で署名をやり直す。
+無料の TSA は保証がなく、1つだけだとそこが止まった日に誰も押せなくなる
+（2026-12 に freeTSA が1週間以上 HTTP 500 を返し続けた）。
 """
 
 from __future__ import annotations
 
 import hashlib
 import io
+import logging
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO, Iterable, Iterator
+from typing import BinaryIO, Iterable, Iterator, Sequence
 
 from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
 from pyhanko.pdf_utils.reader import PdfFileReader
@@ -36,8 +41,46 @@ def _as_stream(target: PdfSource | PdfSink, mode: str) -> Iterator[BinaryIO]:
         with open(target, mode) as stream:  # type: ignore[arg-type]
             yield stream
 
-# 無料の RFC 3161 TSA。プロトタイプの既定値であって、本番の選定結果ではない。
+logger = logging.getLogger(__name__)
+
+# 無料の RFC 3161 TSA。どれも総務大臣の認定はなく、無料なので保証もない。
 FREE_TSA_URL = "https://freetsa.org/tsr"
+DIGICERT_TSA_URL = "http://timestamp.digicert.com"
+SECTIGO_TSA_URL = "http://timestamp.sectigo.com"
+
+# 既定は前から順に試す。運営の厚い商用 CA の無料口を先に置き、個人運営の freeTSA は最後の予備。
+# http でよい。タイムスタンプの応答は TSA の署名つきなので、途中で書き換えられれば検証で分かる
+# （DigiCert の https の口は pyHanko からは通らない）。
+DEFAULT_TSA_URLS: tuple[str, ...] = (DIGICERT_TSA_URL, SECTIGO_TSA_URL, FREE_TSA_URL)
+
+# TSA は1つの URL でも、順に試す並びでも渡せる。None なら時刻を付けない（テスト用）
+TsaUrls = str | Sequence[str] | None
+
+
+def tsa_urls(value: TsaUrls) -> list[str]:
+    """TSA の指定を、試す順の URL の並びにする。
+
+    文字列はカンマか空白で区切る（環境変数 `TSA_URL` にそのまま書けるように）。
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        value = value.replace(",", " ").split()
+    return [url.strip() for url in value if url and url.strip()]
+
+
+class TimestampUnavailable(timestamps.TimestampRequestError):
+    """渡した TSA のどれからもタイムスタンプを取れなかった。"""
+
+    def __init__(self, failures: list[tuple[str, BaseException]]):
+        self.failures = failures
+        detail = "; ".join(f"{url}: {exc}" for url, exc in failures)
+        super().__init__(f"どの TSA からもタイムスタンプを取れなかった（{detail}）")
+
+
+def _timestamper(url: str) -> timestamps.TimeStamper:
+    """URL から TSA の窓口を作る。テストはここを差し替えてネットワークに出ずに済ませる。"""
+    return timestamps.HTTPTimeStamper(url)
 
 
 @dataclass(frozen=True)
@@ -146,13 +189,68 @@ def _sign(
     *,
     field_name: str,
     signer,
-    tsa_url: str | None,
+    tsa_url: TsaUrls,
     reason: str | None,
     signer_name: str | None,
     new_field_spec: "fields.SigFieldSpec | None",
     seal=None,
 ) -> None:
-    timestamper = timestamps.HTTPTimeStamper(tsa_url) if tsa_url else None
+    urls = tsa_urls(tsa_url)
+    with _as_stream(src, "rb") as inf:
+        if inf.seekable():
+            inf.seek(0)
+        original = inf.read()
+
+    def attempt(timestamper: timestamps.TimeStamper | None) -> bytes:
+        # 1回ごとに元の中身から作り直す。途中で TSA に断られた書きかけを次の試みに持ち越さない
+        out = io.BytesIO()
+        _sign_once(
+            io.BytesIO(original),
+            out,
+            field_name=field_name,
+            signer=signer,
+            timestamper=timestamper,
+            reason=reason,
+            signer_name=signer_name,
+            new_field_spec=new_field_spec,
+            seal=seal,
+        )
+        return out.getvalue()
+
+    if not urls:
+        signed = attempt(None)
+    else:
+        failures: list[tuple[str, BaseException]] = []
+        for url in urls:
+            try:
+                signed = attempt(_timestamper(url))
+            except (timestamps.TimestampRequestError, TimeoutError) as exc:
+                failures.append((url, exc))
+                logger.warning("TSA から取れなかったので次を試す: %s (%s)", url, exc)
+                continue
+            if failures:
+                logger.warning("予備の TSA で署名した: %s", url)
+            break
+        else:
+            raise TimestampUnavailable(failures)
+
+    # 書き出すのは署名がそろってから。失敗したときに dst へ書きかけを残さない
+    with _as_stream(dst, "wb") as outf:
+        outf.write(signed)
+
+
+def _sign_once(
+    src: BinaryIO,
+    dst: BinaryIO,
+    *,
+    field_name: str,
+    signer,
+    timestamper: timestamps.TimeStamper | None,
+    reason: str | None,
+    signer_name: str | None,
+    new_field_spec: "fields.SigFieldSpec | None",
+    seal=None,
+) -> None:
     meta = signers.PdfSignatureMetadata(
         field_name=field_name,
         subfilter=fields.SigSeedSubFilter.PADES,
@@ -167,11 +265,8 @@ def _sign(
         stamp_style=_seal_style(seal),
     )
 
-    with _as_stream(src, "rb") as inf, _as_stream(dst, "wb") as outf:
-        writer = IncrementalPdfFileWriter(inf)
-        pdf_signer.sign_pdf(
-            writer, existing_fields_only=new_field_spec is None, output=outf
-        )
+    writer = IncrementalPdfFileWriter(src)
+    pdf_signer.sign_pdf(writer, existing_fields_only=new_field_spec is None, output=dst)
 
 
 def sign_field(
@@ -180,7 +275,7 @@ def sign_field(
     *,
     field_name: str,
     signer,
-    tsa_url: str | None = FREE_TSA_URL,
+    tsa_url: TsaUrls = DEFAULT_TSA_URLS,
     reason: str | None = None,
     signer_name: str | None = None,
     seal=None,
@@ -212,7 +307,7 @@ def sign_invisible(
     *,
     field_name: str,
     signer,
-    tsa_url: str | None = FREE_TSA_URL,
+    tsa_url: TsaUrls = DEFAULT_TSA_URLS,
     reason: str | None = None,
     signer_name: str | None = None,
 ) -> None:
