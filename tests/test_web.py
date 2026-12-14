@@ -1351,3 +1351,95 @@ def test_withdrawing_puts_it_back_in_the_waiting_list(inbox):
     assert "【差し戻しの取り下げ】" in (store_dir / "doc-a.comments.txt").read_text(encoding="utf-8")
 
 
+
+
+# --- 別のオリジンの画面から使う口（/api/inbox と CORS） ------------------------------
+
+
+ORIGIN = "https://desk.example.test"
+
+
+@pytest.fixture
+def api(fields_pdf: Path, sample_pdf: Path, dev_cert, tmp_path: Path):
+    store_dir = tmp_path / "api"
+    store_dir.mkdir()
+    for name in ("doc-a", "doc-b"):
+        (store_dir / f"{name}.pdf").write_bytes(fields_pdf.read_bytes())
+    key, cert = dev_cert
+    identity = FakeIdentityProvider()
+    app = create_app(
+        document_store=CountingStore(LocalDocumentStore(store_dir)),
+        signer_directory=SignerDirectory({"kumiaicho@example.test": SignerEntry(role="組合長", seal_text="松本")}),
+        identity_provider=identity,
+        signer=load_signer(key, cert),
+        qr_secret=SECRET,
+        tsa_url=None,
+        api_origins=(ORIGIN,),
+    )
+    return TestClient(app), identity, store_dir
+
+
+def test_api_inbox_needs_login(api):
+    client, _, _ = api
+    assert client.get("/api/inbox").status_code == 401
+
+
+def test_api_inbox_returns_the_same_lists_as_the_page(api):
+    client, identity, _ = api
+    identity.email = "kumiaicho@example.test"
+    data = client.get("/api/inbox").json()
+
+    assert data["email"] == "kumiaicho@example.test"
+    assert data["role"] == "組合長"
+    assert [row["file_id"] for row in data["waiting"]] == ["doc-a", "doc-b"]
+    assert data["signed"] == [] and data["declined"] == []
+    row = data["waiting"][0]
+    mac = make_mac(SECRET, "doc-a")
+    assert row["links"]["sign"] == f"/s/doc-a/sign?m={mac}"
+    assert row["links"]["document"] == f"/s/doc-a/document.pdf?m={mac}"
+    assert row["csrf"] == _csrf("kumiaicho@example.test", "doc-a")
+    assert "generated" in data["seal_choices"]
+
+
+def test_signing_through_the_api_links(api):
+    """API で受け取った URL と csrf だけで押せる。押した書類は署名済みへ移る。"""
+    client, identity, store_dir = api
+    identity.email = "kumiaicho@example.test"
+    row = client.get("/api/inbox").json()["waiting"][0]
+
+    response = client.post(
+        row["links"]["sign"],
+        data={"csrf": row["csrf"], "seal_choice": "generated"},
+        headers={"X-Requested-With": "inbox"},
+    )
+    assert response.status_code == 202
+    assert list_signature_fields(store_dir / "doc-a.signed.pdf", filled=True) == ["組合長"]
+    data = client.get("/api/inbox").json()
+    assert [r["file_id"] for r in data["signed"]] == ["doc-a"]
+
+
+def test_cors_is_allowed_only_for_the_configured_origin(api):
+    client, identity, _ = api
+    identity.email = "kumiaicho@example.test"
+    allowed = client.get("/api/inbox", headers={"Origin": ORIGIN})
+    assert allowed.headers.get("access-control-allow-origin") == ORIGIN
+    # クッキーは渡させない（本人は Authorization ヘッダーで確かめる）
+    assert allowed.headers.get("access-control-allow-credentials") is None
+
+    other = client.get("/api/inbox", headers={"Origin": "https://evil.example.test"})
+    assert "access-control-allow-origin" not in other.headers
+
+    preflight = client.options(
+        "/api/inbox",
+        headers={"Origin": ORIGIN, "Access-Control-Request-Method": "GET", "Access-Control-Request-Headers": "authorization"},
+    )
+    assert preflight.status_code == 200
+    assert "authorization" in preflight.headers["access-control-allow-headers"].lower()
+
+
+def test_without_api_origins_there_is_no_cors(inbox):
+    client, identity, _ = inbox
+    identity.email = "kumiaicho@example.test"
+    response = client.get("/api/inbox", headers={"Origin": ORIGIN})
+    assert response.status_code == 200
+    assert "access-control-allow-origin" not in response.headers
